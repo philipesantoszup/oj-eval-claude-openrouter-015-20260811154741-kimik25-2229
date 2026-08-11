@@ -13,24 +13,15 @@ inline string getIndexFilename(size_t idx) {
     return IDX_FILES_PREFIX + to_string(idx) + ".dat";
 }
 
-// Index file format:
-// [num_entries(4)] for each entry: [key_len(4)][key][num_values(4)][value(4)]*
+// Use sorted vectors instead of set to save memory
+// Index file: [num_entries(4)] [key_len(4)][key][num_values(4)][value(4)]*
 
-// Data file format:
-// [num_entries(4)] for each entry: [key_len(4)][key][value(4)]
-// Only active (non-deleted) entries
-
-struct Entry {
-    string key;
-    int value;
-};
-
-// In-memory storage: bucket -> key -> sorted values
-unordered_map<string, set<int>> mem_data[NUM_BUCKETS];
+// In-memory storage: bucket -> key -> sorted values vector
+// Use map instead of unordered_map for better memory locality
+map<string, vector<int>> mem_data[NUM_BUCKETS];
 bool modified[NUM_BUCKETS] = {false};
 
 void loadData() {
-    // Load index files
     for (int b = 0; b < NUM_BUCKETS; b++) {
         string idxFile = getIndexFilename(b);
         FILE* fp = fopen(idxFile.c_str(), "rb");
@@ -52,19 +43,21 @@ void loadData() {
             int numVals;
             if (fread(&numVals, sizeof(int), 1, fp) != 1) break;
 
-            set<int>& values = mem_data[b][key];
+            vector<int> values;
+            values.reserve(numVals);
             for (int j = 0; j < numVals; j++) {
                 int val;
                 if (fread(&val, sizeof(int), 1, fp) != 1) break;
-                values.insert(val);
+                values.push_back(val);
             }
+            // Values are already sorted in file
+            mem_data[b][key] = std::move(values);
         }
         fclose(fp);
     }
 }
 
 void saveData() {
-    // Save index files
     for (int b = 0; b < NUM_BUCKETS; b++) {
         if (!modified[b] && mem_data[b].empty()) continue;
 
@@ -89,36 +82,33 @@ void saveData() {
         }
         fclose(fp);
     }
+}
 
-    // Save data file with all entries
-    FILE* fp = fopen(DATA_FILE.c_str(), "wb");
-    if (fp) {
-        int totalEntries = 0;
-        for (int b = 0; b < NUM_BUCKETS; b++) {
-            for (const auto& [key, values] : mem_data[b]) {
-                totalEntries += values.size();
-            }
-        }
-        fwrite(&totalEntries, sizeof(int), 1, fp);
-
-        for (int b = 0; b < NUM_BUCKETS; b++) {
-            for (const auto& [key, values] : mem_data[b]) {
-                for (int val : values) {
-                    int keyLen = key.length();
-                    fwrite(&keyLen, sizeof(int), 1, fp);
-                    fwrite(key.c_str(), 1, keyLen, fp);
-                    fwrite(&val, sizeof(int), 1, fp);
-                }
-            }
-        }
-        fclose(fp);
+// Binary search insert - keep vector sorted
+void sortedInsert(vector<int>& vec, int value) {
+    auto it = lower_bound(vec.begin(), vec.end(), value);
+    if (it == vec.end() || *it != value) {
+        vec.insert(it, value);
     }
+}
+
+// Binary search delete
+bool sortedDelete(vector<int>& vec, int value) {
+    auto it = lower_bound(vec.begin(), vec.end(), value);
+    if (it != vec.end() && *it == value) {
+        vec.erase(it);
+        return true;
+    }
+    return false;
 }
 
 void insert(const string& key, int value) {
     int bucket = hashIndex(key);
     auto& values = mem_data[bucket][key];
-    if (values.insert(value).second) {  // Only mark modified if actually inserted
+
+    auto it = lower_bound(values.begin(), values.end(), value);
+    if (it == values.end() || *it != value) {
+        values.insert(it, value);
         modified[bucket] = true;
     }
 }
@@ -127,7 +117,9 @@ void deleteEntry(const string& key, int value) {
     int bucket = hashIndex(key);
     auto it = mem_data[bucket].find(key);
     if (it != mem_data[bucket].end()) {
-        if (it->second.erase(value)) {
+        auto vit = lower_bound(it->second.begin(), it->second.end(), value);
+        if (vit != it->second.end() && *vit == value) {
+            it->second.erase(vit);
             modified[bucket] = true;
             if (it->second.empty()) {
                 mem_data[bucket].erase(it);
