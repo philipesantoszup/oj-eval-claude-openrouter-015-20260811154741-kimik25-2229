@@ -13,35 +13,60 @@ inline string getIndexFilename(size_t idx) {
     return IDX_FILES_PREFIX + to_string(idx) + ".dat";
 }
 
-// Data file format: [key_len(4)][key][value(4)]
-// Index entry: [key_len(4)][key][num_values(4)][value1(4)][pos1(8)][value2(4)][pos2(8)]...
-// Position is byte offset in data file
-
-struct IndexValue {
-    int value;
-    long long pos;
-};
-
-// In-memory representation of index for a bucket
-unordered_map<string, vector<IndexValue>> mem_indices[NUM_BUCKETS];
-bool indices_loaded[NUM_BUCKETS] = {false};
+// Only cache currently accessed bucket's index in memory
+// Each entry: key -> sorted vector of (value, position)
+unordered_map<string, vector<pair<int, long long>>>* cur_cache = nullptr;
+int cur_bucket = -1;
+bool cache_dirty = false;
 
 FILE* data_fp = nullptr;
 
-void loadBucketIndex(int bucket) {
-    if (indices_loaded[bucket]) return;
+void closeCache() {
+    if (cur_cache && cache_dirty && cur_bucket >= 0) {
+        string idxFile = getIndexFilename(cur_bucket);
+        FILE* fp = fopen(idxFile.c_str(), "wb");
+        if (fp) {
+            int num_keys = cur_cache->size();
+            fwrite(&num_keys, sizeof(int), 1, fp);
+
+            for (const auto& [key, values] : *cur_cache) {
+                int keyLen = key.length();
+                fwrite(&keyLen, sizeof(int), 1, fp);
+                fwrite(key.c_str(), 1, keyLen, fp);
+
+                int num_values = values.size();
+                fwrite(&num_values, sizeof(int), 1, fp);
+
+                for (const auto& [val, pos] : values) {
+                    fwrite(&val, sizeof(int), 1, fp);
+                    fwrite(&pos, sizeof(long long), 1, fp);
+                }
+            }
+            fclose(fp);
+        }
+    }
+    delete cur_cache;
+    cur_cache = nullptr;
+    cur_bucket = -1;
+    cache_dirty = false;
+}
+
+void loadCache(int bucket) {
+    if (cur_bucket == bucket) return;
+
+    closeCache();
+
+    cur_cache = new unordered_map<string, vector<pair<int, long long>>>();
+    cur_bucket = bucket;
+    cache_dirty = false;
 
     string idxFile = getIndexFilename(bucket);
     FILE* fp = fopen(idxFile.c_str(), "rb");
-    if (!fp) {
-        indices_loaded[bucket] = true;
-        return;
-    }
+    if (!fp) return;
 
     int num_keys;
     if (fread(&num_keys, sizeof(int), 1, fp) != 1) {
         fclose(fp);
-        indices_loaded[bucket] = true;
         return;
     }
 
@@ -55,75 +80,45 @@ void loadBucketIndex(int bucket) {
         int num_values;
         if (fread(&num_values, sizeof(int), 1, fp) != 1) break;
 
-        vector<IndexValue> values;
+        vector<pair<int, long long>> values;
         values.reserve(num_values);
 
         for (int j = 0; j < num_values; j++) {
-            IndexValue iv;
-            if (fread(&iv.value, sizeof(int), 1, fp) != 1) break;
-            if (fread(&iv.pos, sizeof(long long), 1, fp) != 1) break;
-            values.push_back(iv);
+            int val;
+            long long pos;
+            if (fread(&val, sizeof(int), 1, fp) != 1) break;
+            if (fread(&pos, sizeof(long long), 1, fp) != 1) break;
+            values.push_back({val, pos});
         }
 
-        mem_indices[bucket][key] = std::move(values);
-    }
-
-    fclose(fp);
-    indices_loaded[bucket] = true;
-}
-
-void saveBucketIndex(int bucket) {
-    string idxFile = getIndexFilename(bucket);
-    FILE* fp = fopen(idxFile.c_str(), "wb");
-    if (!fp) return;
-
-    int num_keys = mem_indices[bucket].size();
-    fwrite(&num_keys, sizeof(int), 1, fp);
-
-    for (const auto& [key, values] : mem_indices[bucket]) {
-        int keyLen = key.length();
-        fwrite(&keyLen, sizeof(int), 1, fp);
-        fwrite(key.c_str(), 1, keyLen, fp);
-
-        int num_values = values.size();
-        fwrite(&num_values, sizeof(int), 1, fp);
-
-        for (const auto& iv : values) {
-            fwrite(&iv.value, sizeof(int), 1, fp);
-            fwrite(&iv.pos, sizeof(long long), 1, fp);
-        }
+        (*cur_cache)[key] = std::move(values);
     }
 
     fclose(fp);
 }
 
 void initDataFile() {
-    data_fp = fopen(DATA_FILE.c_str(), "a+b");
     if (!data_fp) {
-        data_fp = fopen(DATA_FILE.c_str(), "w+b");
-    }
-}
-
-void closeDataFile() {
-    if (data_fp) {
-        fclose(data_fp);
-        data_fp = nullptr;
+        data_fp = fopen(DATA_FILE.c_str(), "a+b");
+        if (!data_fp) {
+            data_fp = fopen(DATA_FILE.c_str(), "w+b");
+        }
     }
 }
 
 void insert(const string& key, int value) {
     int bucket = hashIndex(key);
-    loadBucketIndex(bucket);
+    loadCache(bucket);
 
-    auto& entries = mem_indices[bucket][key];
+    auto& entries = (*cur_cache)[key];
 
     // Check if value already exists
-    for (const auto& e : entries) {
-        if (e.value == value) return;
+    for (const auto& [v, p] : entries) {
+        if (v == value) return;
     }
 
     // Append to data file
-    if (!data_fp) initDataFile();
+    initDataFile();
     fseek(data_fp, 0, SEEK_END);
     long long pos = ftell(data_fp);
 
@@ -131,42 +126,43 @@ void insert(const string& key, int value) {
     fwrite(&keyLen, sizeof(int), 1, data_fp);
     fwrite(key.c_str(), 1, keyLen, data_fp);
     fwrite(&value, sizeof(int), 1, data_fp);
-    fflush(data_fp);
 
     entries.push_back({value, pos});
 
-    // Keep entries sorted by value for faster output
-    // Using insertion sort since we usually append
+    // Keep entries sorted by value
     for (int i = (int)entries.size() - 2; i >= 0; i--) {
-        if (entries[i].value > entries[i+1].value) {
+        if (entries[i].first > entries[i+1].first) {
             swap(entries[i], entries[i+1]);
         } else {
             break;
         }
     }
+
+    cache_dirty = true;
 }
 
 void deleteEntry(const string& key, int value) {
     int bucket = hashIndex(key);
-    loadBucketIndex(bucket);
+    loadCache(bucket);
 
-    auto it = mem_indices[bucket].find(key);
-    if (it == mem_indices[bucket].end()) return;
+    auto it = cur_cache->find(key);
+    if (it == cur_cache->end()) return;
 
     auto& entries = it->second;
     for (auto vit = entries.begin(); vit != entries.end(); ++vit) {
-        if (vit->value == value) {
-            // Mark as deleted in data file by setting keyLen to -1
-            if (!data_fp) initDataFile();
-            fseek(data_fp, vit->pos, SEEK_SET);
+        if (vit->first == value) {
+            // Mark as deleted in data file
+            initDataFile();
+            fseek(data_fp, vit->second, SEEK_SET);
             int keyLen = -1;
             fwrite(&keyLen, sizeof(int), 1, data_fp);
-            fflush(data_fp);
 
             entries.erase(vit);
             if (entries.empty()) {
-                mem_indices[bucket].erase(it);
+                cur_cache->erase(it);
             }
+
+            cache_dirty = true;
             return;
         }
     }
@@ -174,10 +170,10 @@ void deleteEntry(const string& key, int value) {
 
 void find(const string& key) {
     int bucket = hashIndex(key);
-    loadBucketIndex(bucket);
+    loadCache(bucket);
 
-    auto it = mem_indices[bucket].find(key);
-    if (it == mem_indices[bucket].end() || it->second.empty()) {
+    auto it = cur_cache->find(key);
+    if (it == cur_cache->end() || it->second.empty()) {
         cout << "null\n";
         return;
     }
@@ -188,20 +184,20 @@ void find(const string& key) {
     vector<int> values;
     values.reserve(entries.size());
 
-    if (!data_fp) initDataFile();
+    initDataFile();
 
-    for (const auto& e : entries) {
-        fseek(data_fp, e.pos, SEEK_SET);
+    for (const auto& [val, pos] : entries) {
+        fseek(data_fp, pos, SEEK_SET);
         int keyLen;
         if (fread(&keyLen, sizeof(int), 1, data_fp) == 1 && keyLen > 0) {
-            values.push_back(e.value);
+            values.push_back(val);
         }
     }
 
     if (values.empty()) {
         cout << "null\n";
     } else {
-        // Already sorted from insert
+        // Already sorted
         for (size_t i = 0; i < values.size(); i++) {
             if (i > 0) cout << ' ';
             cout << values[i];
@@ -240,8 +236,6 @@ int main() {
         }
     }
 
-    initDataFile();
-
     int n;
     cin >> n;
 
@@ -263,14 +257,11 @@ int main() {
         }
     }
 
-    // Save all indices
-    for (int i = 0; i < NUM_BUCKETS; i++) {
-        if (indices_loaded[i]) {
-            saveBucketIndex(i);
-        }
+    closeCache();
+    if (data_fp) {
+        fclose(data_fp);
+        data_fp = nullptr;
     }
-
-    closeDataFile();
 
     return 0;
 }
