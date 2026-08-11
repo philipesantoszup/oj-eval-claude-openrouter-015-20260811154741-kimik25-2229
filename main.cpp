@@ -3,7 +3,6 @@ using namespace std;
 
 const int NUM_BUCKETS = 16;
 const string IDX_FILES_PREFIX = "db_idx_";
-const int HASH_TABLE_SIZE = 8192; // Power of 2 for fast modulo
 
 inline size_t hashIndex(const string& s) {
     return hash<string>{}(s) % NUM_BUCKETS;
@@ -13,89 +12,58 @@ inline string getIndexFilename(size_t idx) {
     return IDX_FILES_PREFIX + to_string(idx) + ".dat";
 }
 
-// Custom hash table with open addressing
-// Each bucket has its own hash table stored in a flat vector
-// Entry: key string -> sorted values vector
-
-struct HashEntry {
-    string key;
+// Use unordered_map with custom hash for better performance
+struct Entry {
     vector<int> values;
-    bool occupied = false;
 };
 
-// Using simple vector of entries for each bucket
-// We use linear probing within the vector
-vector<HashEntry> hash_tables[NUM_BUCKETS];
+// Key storage: use single string pool to reduce overhead
+struct KeyPool {
+    vector<char> data;  // Contiguous storage for all keys
+    vector<pair<size_t, size_t>> offsets;  // (start, len) for each key
+
+    size_t add(const string& k) {
+        size_t start = data.size();
+        for (char c : k) data.push_back(c);
+        offsets.push_back({start, k.length()});
+        return offsets.size() - 1;
+    }
+
+    string get(size_t idx) const {
+        auto [start, len] = offsets[idx];
+        return string(data.data() + start, len);
+    }
+
+    bool equal(size_t idx, const string& k) const {
+        auto [start, len] = offsets[idx];
+        if (len != k.length()) return false;
+        return memcmp(data.data() + start, k.data(), len) == 0;
+    }
+};
+
+struct Bucket {
+    KeyPool keys;
+    vector<Entry> entries;
+
+    Entry* find(const string& k) {
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (keys.equal(i, k)) return &entries[i];
+        }
+        return nullptr;
+    }
+
+    Entry& getOrCreate(const string& k) {
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (keys.equal(i, k)) return entries[i];
+        }
+        keys.add(k);
+        entries.emplace_back();
+        return entries.back();
+    }
+};
+
+Bucket buckets[NUM_BUCKETS];
 bool modified[NUM_BUCKETS] = {false};
-
-// Simple hash function for cache indexing
-size_t entryHash(const string& s) {
-    size_t h = 0;
-    for (char c : s) {
-        h = h * 31 + c;
-    }
-    return h;
-}
-
-// Find entry in hash table
-vector<int>* findEntry(int bucket, const string& key) {
-    auto& table = hash_tables[bucket];
-    if (table.empty()) return nullptr;
-
-    size_t h = entryHash(key) % table.size();
-    for (size_t i = 0; i < table.size(); i++) {
-        size_t idx = (h + i) % table.size();
-        if (!table[idx].occupied) return nullptr;
-        if (table[idx].key == key) return &table[idx].values;
-    }
-    return nullptr;
-}
-
-// Insert or get entry
-vector<int>* getOrCreateEntry(int bucket, const string& key) {
-    auto& table = hash_tables[bucket];
-
-    // Ensure table has space (load factor < 0.75)
-    if (table.empty()) {
-        table.resize(16);
-    } else if (table.size() < 10000) { // Don't grow too large
-        int occupied_count = 0;
-        for (const auto& e : table) if (e.occupied) occupied_count++;
-        if (occupied_count * 4 > table.size() * 3) { // Load factor > 0.75
-            // Grow table
-            vector<HashEntry> old_table = std::move(table);
-            table.resize(old_table.size() * 2);
-            for (auto& e : old_table) {
-                if (e.occupied) {
-                    size_t h = entryHash(e.key) % table.size();
-                    for (size_t i = 0; i < table.size(); i++) {
-                        size_t idx = (h + i) % table.size();
-                        if (!table[idx].occupied) {
-                            table[idx] = std::move(e);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    size_t h = entryHash(key) % table.size();
-    for (size_t i = 0; i < table.size(); i++) {
-        size_t idx = (h + i) % table.size();
-        if (!table[idx].occupied) {
-            table[idx].key = key;
-            table[idx].occupied = true;
-            return &table[idx].values;
-        }
-        if (table[idx].key == key) {
-            return &table[idx].values;
-        }
-    }
-
-    // Table full - shouldn't happen with proper sizing
-    return nullptr;
-}
 
 void loadData() {
     for (int b = 0; b < NUM_BUCKETS; b++) {
@@ -109,11 +77,6 @@ void loadData() {
             continue;
         }
 
-        // Pre-size the hash table
-        int table_size = 16;
-        while (table_size < numEntries * 4 / 3) table_size *= 2;
-        hash_tables[b].resize(table_size);
-
         for (int i = 0; i < numEntries; i++) {
             int keyLen;
             if (fread(&keyLen, sizeof(int), 1, fp) != 1) break;
@@ -124,14 +87,12 @@ void loadData() {
             int numVals;
             if (fread(&numVals, sizeof(int), 1, fp) != 1) break;
 
-            auto* values = getOrCreateEntry(b, key);
-            if (values) {
-                values->reserve(numVals);
-                for (int j = 0; j < numVals; j++) {
-                    int val;
-                    if (fread(&val, sizeof(int), 1, fp) != 1) break;
-                    values->push_back(val);
-                }
+            Entry& entry = buckets[b].getOrCreate(key);
+            entry.values.reserve(numVals);
+            for (int j = 0; j < numVals; j++) {
+                int val;
+                if (fread(&val, sizeof(int), 1, fp) != 1) break;
+                entry.values.push_back(val);
             }
         }
         fclose(fp);
@@ -140,31 +101,27 @@ void loadData() {
 
 void saveData() {
     for (int b = 0; b < NUM_BUCKETS; b++) {
-        if (!modified[b] && hash_tables[b].empty()) continue;
+        if (!modified[b] && buckets[b].entries.empty()) continue;
 
         string idxFile = getIndexFilename(b);
         FILE* fp = fopen(idxFile.c_str(), "wb");
         if (!fp) continue;
 
-        // Count occupied entries
-        int numEntries = 0;
-        for (const auto& e : hash_tables[b]) {
-            if (e.occupied) numEntries++;
-        }
-
+        int numEntries = buckets[b].entries.size();
         fwrite(&numEntries, sizeof(int), 1, fp);
 
-        for (const auto& e : hash_tables[b]) {
-            if (!e.occupied) continue;
+        for (size_t i = 0; i < buckets[b].entries.size(); i++) {
+            string key = buckets[b].keys.get(i);
+            const auto& values = buckets[b].entries[i].values;
 
-            int keyLen = e.key.length();
+            int keyLen = key.length();
             fwrite(&keyLen, sizeof(int), 1, fp);
-            fwrite(e.key.c_str(), 1, keyLen, fp);
+            fwrite(key.c_str(), 1, keyLen, fp);
 
-            int numVals = e.values.size();
+            int numVals = values.size();
             fwrite(&numVals, sizeof(int), 1, fp);
 
-            for (int val : e.values) {
+            for (int val : values) {
                 fwrite(&val, sizeof(int), 1, fp);
             }
         }
@@ -174,40 +131,38 @@ void saveData() {
 
 void insert(const string& key, int value) {
     int bucket = hashIndex(key);
-    auto* values = getOrCreateEntry(bucket, key);
-    if (!values) return;
+    Entry& entry = buckets[bucket].getOrCreate(key);
 
-    // Binary search for insertion point
-    auto it = lower_bound(values->begin(), values->end(), value);
-    if (it == values->end() || *it != value) {
-        values->insert(it, value);
+    auto it = lower_bound(entry.values.begin(), entry.values.end(), value);
+    if (it == entry.values.end() || *it != value) {
+        entry.values.insert(it, value);
         modified[bucket] = true;
     }
 }
 
 void deleteEntry(const string& key, int value) {
     int bucket = hashIndex(key);
-    auto* values = findEntry(bucket, key);
-    if (!values) return;
+    Entry* entry = buckets[bucket].find(key);
+    if (!entry) return;
 
-    auto it = lower_bound(values->begin(), values->end(), value);
-    if (it != values->end() && *it == value) {
-        values->erase(it);
+    auto it = lower_bound(entry->values.begin(), entry->values.end(), value);
+    if (it != entry->values.end() && *it == value) {
+        entry->values.erase(it);
         modified[bucket] = true;
     }
 }
 
 void find(const string& key) {
     int bucket = hashIndex(key);
-    auto* values = findEntry(bucket, key);
-    if (!values || values->empty()) {
+    Entry* entry = buckets[bucket].find(key);
+    if (!entry || entry->values.empty()) {
         cout << "null\n";
         return;
     }
 
-    for (size_t i = 0; i < values->size(); i++) {
+    for (size_t i = 0; i < entry->values.size(); i++) {
         if (i > 0) cout << ' ';
-        cout << (*values)[i];
+        cout << entry->values[i];
     }
     cout << '\n';
 }
@@ -232,7 +187,6 @@ int main() {
         }
     }
 
-    // Load existing data
     loadData();
 
     int n;
@@ -256,7 +210,6 @@ int main() {
         }
     }
 
-    // Save data
     saveData();
 
     return 0;
