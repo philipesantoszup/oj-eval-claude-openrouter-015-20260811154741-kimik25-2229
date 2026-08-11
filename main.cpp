@@ -13,52 +13,42 @@ inline string getIndexFilename(size_t idx) {
     return IDX_FILES_PREFIX + to_string(idx) + ".dat";
 }
 
-// Only cache currently accessed bucket's index in memory
-// Each entry: key -> sorted vector of (value, position)
-unordered_map<string, vector<pair<int, long long>>>* cur_cache = nullptr;
-int cur_bucket = -1;
-bool cache_dirty = false;
+// LRU Cache entry
+struct CacheEntry {
+    vector<pair<int, long long>> values;
+    list<string>::iterator lru_it;
+};
+
+// Global cache with LRU eviction
+unordered_map<string, CacheEntry> global_cache;
+list<string> lru_list;
+const size_t GLOBAL_CACHE_LIMIT = 8192; // Cache more entries
 
 FILE* data_fp = nullptr;
 
-void closeCache() {
-    if (cur_cache && cache_dirty && cur_bucket >= 0) {
-        string idxFile = getIndexFilename(cur_bucket);
-        FILE* fp = fopen(idxFile.c_str(), "wb");
-        if (fp) {
-            int num_keys = cur_cache->size();
-            fwrite(&num_keys, sizeof(int), 1, fp);
-
-            for (const auto& [key, values] : *cur_cache) {
-                int keyLen = key.length();
-                fwrite(&keyLen, sizeof(int), 1, fp);
-                fwrite(key.c_str(), 1, keyLen, fp);
-
-                int num_values = values.size();
-                fwrite(&num_values, sizeof(int), 1, fp);
-
-                for (const auto& [val, pos] : values) {
-                    fwrite(&val, sizeof(int), 1, fp);
-                    fwrite(&pos, sizeof(long long), 1, fp);
-                }
-            }
-            fclose(fp);
-        }
+void evictIfNeeded() {
+    while (global_cache.size() > GLOBAL_CACHE_LIMIT && !lru_list.empty()) {
+        string key_to_evict = lru_list.back();
+        global_cache.erase(key_to_evict);
+        lru_list.pop_back();
     }
-    delete cur_cache;
-    cur_cache = nullptr;
-    cur_bucket = -1;
-    cache_dirty = false;
 }
 
-void loadCache(int bucket) {
-    if (cur_bucket == bucket) return;
+void touchKey(const string& key) {
+    auto it = global_cache.find(key);
+    if (it != global_cache.end()) {
+        // Move to front
+        lru_list.erase(it->second.lru_it);
+        lru_list.push_front(key);
+        it->second.lru_it = lru_list.begin();
+    }
+}
 
-    closeCache();
-
-    cur_cache = new unordered_map<string, vector<pair<int, long long>>>();
-    cur_bucket = bucket;
-    cache_dirty = false;
+void loadFromIndex(int bucket, const string& key) {
+    if (global_cache.find(key) != global_cache.end()) {
+        touchKey(key);
+        return;
+    }
 
     string idxFile = getIndexFilename(bucket);
     FILE* fp = fopen(idxFile.c_str(), "rb");
@@ -74,8 +64,8 @@ void loadCache(int bucket) {
         int keyLen;
         if (fread(&keyLen, sizeof(int), 1, fp) != 1) break;
 
-        string key(keyLen, '\0');
-        if (fread(&key[0], 1, keyLen, fp) != (size_t)keyLen) break;
+        string fileKey(keyLen, '\0');
+        if (fread(&fileKey[0], 1, keyLen, fp) != (size_t)keyLen) break;
 
         int num_values;
         if (fread(&num_values, sizeof(int), 1, fp) != 1) break;
@@ -91,10 +81,95 @@ void loadCache(int bucket) {
             values.push_back({val, pos});
         }
 
-        (*cur_cache)[key] = std::move(values);
+        if (fileKey == key) {
+            evictIfNeeded();
+            lru_list.push_front(key);
+            global_cache[key] = {std::move(values), lru_list.begin()};
+            fclose(fp);
+            return;
+        }
     }
 
     fclose(fp);
+}
+
+void saveIndices() {
+    // Group entries by bucket
+    vector<vector<pair<string, vector<pair<int, long long>>>>> bucket_entries(NUM_BUCKETS);
+
+    for (const auto& [key, entry] : global_cache) {
+        int bucket = hashIndex(key);
+        bucket_entries[bucket].push_back({key, entry.values});
+    }
+
+    // Also need to save keys that are not in cache but were in index file
+    // For simplicity, we load all existing indices, merge with cache, and save
+    for (int bucket = 0; bucket < NUM_BUCKETS; bucket++) {
+        string idxFile = getIndexFilename(bucket);
+
+        // Load existing
+        unordered_map<string, vector<pair<int, long long>>> all_entries;
+
+        FILE* fp = fopen(idxFile.c_str(), "rb");
+        if (fp) {
+            int num_keys;
+            if (fread(&num_keys, sizeof(int), 1, fp) == 1) {
+                for (int i = 0; i < num_keys; i++) {
+                    int keyLen;
+                    if (fread(&keyLen, sizeof(int), 1, fp) != 1) break;
+
+                    string key(keyLen, '\0');
+                    if (fread(&key[0], 1, keyLen, fp) != (size_t)keyLen) break;
+
+                    int num_values;
+                    if (fread(&num_values, sizeof(int), 1, fp) != 1) break;
+
+                    vector<pair<int, long long>> values;
+                    values.reserve(num_values);
+
+                    for (int j = 0; j < num_values; j++) {
+                        int val;
+                        long long pos;
+                        if (fread(&val, sizeof(int), 1, fp) != 1) break;
+                        if (fread(&pos, sizeof(long long), 1, fp) != 1) break;
+                        values.push_back({val, pos});
+                    }
+
+                    all_entries[key] = std::move(values);
+                }
+            }
+            fclose(fp);
+        }
+
+        // Merge with cache
+        for (const auto& [key, entry] : global_cache) {
+            if (hashIndex(key) == bucket) {
+                all_entries[key] = entry.values;
+            }
+        }
+
+        // Save
+        fp = fopen(idxFile.c_str(), "wb");
+        if (fp) {
+            int num_keys = all_entries.size();
+            fwrite(&num_keys, sizeof(int), 1, fp);
+
+            for (const auto& [key, values] : all_entries) {
+                int keyLen = key.length();
+                fwrite(&keyLen, sizeof(int), 1, fp);
+                fwrite(key.c_str(), 1, keyLen, fp);
+
+                int num_values = values.size();
+                fwrite(&num_values, sizeof(int), 1, fp);
+
+                for (const auto& [val, pos] : values) {
+                    fwrite(&val, sizeof(int), 1, fp);
+                    fwrite(&pos, sizeof(long long), 1, fp);
+                }
+            }
+            fclose(fp);
+        }
+    }
 }
 
 void initDataFile() {
@@ -108,16 +183,29 @@ void initDataFile() {
 
 void insert(const string& key, int value) {
     int bucket = hashIndex(key);
-    loadCache(bucket);
 
-    auto& entries = (*cur_cache)[key];
-
-    // Check if value already exists
-    for (const auto& [v, p] : entries) {
-        if (v == value) return;
+    auto cache_it = global_cache.find(key);
+    if (cache_it == global_cache.end()) {
+        loadFromIndex(bucket, key);
+        cache_it = global_cache.find(key);
+    } else {
+        touchKey(key);
     }
 
-    // Append to data file
+    vector<pair<int, long long>>* entries;
+    if (cache_it == global_cache.end()) {
+        evictIfNeeded();
+        lru_list.push_front(key);
+        global_cache[key] = {vector<pair<int, long long>>(), lru_list.begin()};
+        entries = &global_cache[key].values;
+    } else {
+        entries = &cache_it->second.values;
+        // Check if exists
+        for (const auto& [v, p] : *entries) {
+            if (v == value) return;
+        }
+    }
+
     initDataFile();
     fseek(data_fp, 0, SEEK_END);
     long long pos = ftell(data_fp);
@@ -127,42 +215,38 @@ void insert(const string& key, int value) {
     fwrite(key.c_str(), 1, keyLen, data_fp);
     fwrite(&value, sizeof(int), 1, data_fp);
 
-    entries.push_back({value, pos});
-
-    // Keep entries sorted by value
-    for (int i = (int)entries.size() - 2; i >= 0; i--) {
-        if (entries[i].first > entries[i+1].first) {
-            swap(entries[i], entries[i+1]);
-        } else {
-            break;
-        }
-    }
-
-    cache_dirty = true;
+    // Insert sorted
+    auto it = entries->begin();
+    while (it != entries->end() && it->first < value) ++it;
+    entries->insert(it, {value, pos});
 }
 
 void deleteEntry(const string& key, int value) {
     int bucket = hashIndex(key);
-    loadCache(bucket);
 
-    auto it = cur_cache->find(key);
-    if (it == cur_cache->end()) return;
+    auto cache_it = global_cache.find(key);
+    if (cache_it == global_cache.end()) {
+        loadFromIndex(bucket, key);
+        cache_it = global_cache.find(key);
+    } else {
+        touchKey(key);
+    }
 
-    auto& entries = it->second;
-    for (auto vit = entries.begin(); vit != entries.end(); ++vit) {
-        if (vit->first == value) {
-            // Mark as deleted in data file
+    if (cache_it == global_cache.end()) return;
+
+    auto& entries = cache_it->second.values;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->first == value) {
             initDataFile();
-            fseek(data_fp, vit->second, SEEK_SET);
+            fseek(data_fp, it->second, SEEK_SET);
             int keyLen = -1;
             fwrite(&keyLen, sizeof(int), 1, data_fp);
 
-            entries.erase(vit);
+            entries.erase(it);
             if (entries.empty()) {
-                cur_cache->erase(it);
+                global_cache.erase(cache_it);
+                lru_list.remove(key);
             }
-
-            cache_dirty = true;
             return;
         }
     }
@@ -170,47 +254,45 @@ void deleteEntry(const string& key, int value) {
 
 void find(const string& key) {
     int bucket = hashIndex(key);
-    loadCache(bucket);
 
-    auto it = cur_cache->find(key);
-    if (it == cur_cache->end() || it->second.empty()) {
+    auto cache_it = global_cache.find(key);
+    if (cache_it == global_cache.end()) {
+        loadFromIndex(bucket, key);
+        cache_it = global_cache.find(key);
+    } else {
+        touchKey(key);
+    }
+
+    if (cache_it == global_cache.end() || cache_it->second.values.empty()) {
         cout << "null\n";
         return;
     }
 
-    const auto& entries = it->second;
-
-    // Verify entries are not deleted
-    vector<int> values;
-    values.reserve(entries.size());
+    const auto& entries = cache_it->second.values;
 
     initDataFile();
 
+    bool first = true;
     for (const auto& [val, pos] : entries) {
         fseek(data_fp, pos, SEEK_SET);
         int keyLen;
         if (fread(&keyLen, sizeof(int), 1, data_fp) == 1 && keyLen > 0) {
-            values.push_back(val);
+            if (!first) cout << ' ';
+            cout << val;
+            first = false;
         }
     }
 
-    if (values.empty()) {
-        cout << "null\n";
-    } else {
-        // Already sorted
-        for (size_t i = 0; i < values.size(); i++) {
-            if (i > 0) cout << ' ';
-            cout << values[i];
-        }
-        cout << '\n';
+    if (first) {
+        cout << "null";
     }
+    cout << '\n';
 }
 
 int main() {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
 
-    // Create files if they don't exist
     {
         FILE* fp = fopen(DATA_FILE.c_str(), "rb");
         if (!fp) {
@@ -257,10 +339,10 @@ int main() {
         }
     }
 
-    closeCache();
+    saveIndices();
+
     if (data_fp) {
         fclose(data_fp);
-        data_fp = nullptr;
     }
 
     return 0;
