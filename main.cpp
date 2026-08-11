@@ -4,97 +4,116 @@ using namespace std;
 const int NUM_FILES = 16;
 const string FILE_PREFIX = "db_";
 
-size_t hashIndex(const string& s) {
+inline size_t hashIndex(const string& s) {
     return hash<string>{}(s) % NUM_FILES;
 }
 
-string getFilename(size_t idx) {
+inline string getFilename(size_t idx) {
     return FILE_PREFIX + to_string(idx) + ".dat";
 }
 
-struct Record {
-    bool deleted;
-    int keyLen;
-    string key;
-    int value;
-};
+// In-memory cache for recent find operations
+// Maps key -> sorted list of values
+// This helps when there are repeated finds on the same key
+unordered_map<string, vector<int>> cache;
+const size_t CACHE_SIZE_LIMIT = 5000;
+
+void clearCacheIfNeeded() {
+    if (cache.size() > CACHE_SIZE_LIMIT) {
+        cache.clear();
+    }
+}
 
 void insert(const string& index, int value) {
+    // Invalidate cache for this key
+    cache.erase(index);
+
     size_t fileIdx = hashIndex(index);
     string filename = getFilename(fileIdx);
 
-    ofstream ofs(filename, ios::binary | ios::app);
-    if (!ofs) {
-        cerr << "Failed to open file for writing: " << filename << endl;
-        return;
+    FILE* fp = fopen(filename.c_str(), "ab");
+    if (!fp) {
+        fp = fopen(filename.c_str(), "wb");
+        if (!fp) return;
     }
 
     bool deleted = false;
     int keyLen = index.length();
 
-    ofs.write(reinterpret_cast<const char*>(&deleted), sizeof(deleted));
-    ofs.write(reinterpret_cast<const char*>(&keyLen), sizeof(keyLen));
-    ofs.write(index.c_str(), keyLen);
-    ofs.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    fwrite(&deleted, 1, 1, fp);
+    fwrite(&keyLen, sizeof(int), 1, fp);
+    fwrite(index.c_str(), 1, keyLen, fp);
+    fwrite(&value, sizeof(int), 1, fp);
 
-    ofs.close();
+    fclose(fp);
 }
 
 void deleteEntry(const string& index, int value) {
+    // Invalidate cache for this key
+    cache.erase(index);
+
     size_t fileIdx = hashIndex(index);
     string filename = getFilename(fileIdx);
 
-    fstream fs(filename, ios::binary | ios::in | ios::out);
-    if (!fs) {
-        return;
-    }
+    FILE* fp = fopen(filename.c_str(), "r+b");
+    if (!fp) return;
 
-    streampos pos;
+    long long pos = 0;
     bool deleted;
     int keyLen;
     string key;
     int val;
 
     while (true) {
-        pos = fs.tellg();
+        pos = ftell(fp);
 
-        fs.read(reinterpret_cast<char*>(&deleted), sizeof(deleted));
-        if (!fs) break;
-
-        fs.read(reinterpret_cast<char*>(&keyLen), sizeof(keyLen));
-        if (!fs) break;
+        if (fread(&deleted, 1, 1, fp) != 1) break;
+        if (fread(&keyLen, sizeof(int), 1, fp) != 1) break;
 
         key.resize(keyLen);
-        fs.read(&key[0], keyLen);
-        if (!fs) break;
-
-        fs.read(reinterpret_cast<char*>(&val), sizeof(val));
-        if (!fs) break;
+        if (fread(&key[0], 1, keyLen, fp) != (size_t)keyLen) break;
+        if (fread(&val, sizeof(int), 1, fp) != 1) break;
 
         if (!deleted && key == index && val == value) {
             deleted = true;
-            fs.seekp(pos);
-            fs.write(reinterpret_cast<const char*>(&deleted), sizeof(deleted));
-            fs.close();
+            fseek(fp, pos, SEEK_SET);
+            fwrite(&deleted, 1, 1, fp);
+            fclose(fp);
             return;
         }
     }
 
-    fs.close();
+    fclose(fp);
 }
 
 void find(const string& index) {
+    // Check cache first
+    auto cacheIt = cache.find(index);
+    if (cacheIt != cache.end()) {
+        const auto& values = cacheIt->second;
+        if (values.empty()) {
+            cout << "null\n";
+        } else {
+            for (size_t i = 0; i < values.size(); i++) {
+                if (i > 0) cout << ' ';
+                cout << values[i];
+            }
+            cout << '\n';
+        }
+        return;
+    }
+
     size_t fileIdx = hashIndex(index);
     string filename = getFilename(fileIdx);
 
-    vector<int> values;
-    values.reserve(64);
-
-    ifstream ifs(filename, ios::binary);
-    if (!ifs) {
+    FILE* fp = fopen(filename.c_str(), "rb");
+    if (!fp) {
         cout << "null\n";
         return;
     }
+
+    vector<int> values;
+    values.reserve(64);
 
     bool deleted;
     int keyLen;
@@ -102,35 +121,34 @@ void find(const string& index) {
     int val;
 
     while (true) {
-        ifs.read(reinterpret_cast<char*>(&deleted), sizeof(deleted));
-        if (!ifs) break;
-
-        ifs.read(reinterpret_cast<char*>(&keyLen), sizeof(keyLen));
-        if (!ifs) break;
+        if (fread(&deleted, 1, 1, fp) != 1) break;
+        if (fread(&keyLen, sizeof(int), 1, fp) != 1) break;
 
         key.resize(keyLen);
-        ifs.read(&key[0], keyLen);
-        if (!ifs) break;
-
-        ifs.read(reinterpret_cast<char*>(&val), sizeof(val));
-        if (!ifs) break;
+        if (fread(&key[0], 1, keyLen, fp) != (size_t)keyLen) break;
+        if (fread(&val, sizeof(int), 1, fp) != 1) break;
 
         if (!deleted && key == index) {
             values.push_back(val);
         }
     }
 
-    ifs.close();
+    fclose(fp);
+
+    sort(values.begin(), values.end());
+
+    // Store in cache
+    clearCacheIfNeeded();
+    cache[index] = values;
 
     if (values.empty()) {
         cout << "null\n";
     } else {
-        sort(values.begin(), values.end());
         for (size_t i = 0; i < values.size(); i++) {
-            if (i > 0) cout << " ";
+            if (i > 0) cout << ' ';
             cout << values[i];
         }
-        cout << "\n";
+        cout << '\n';
     }
 }
 
@@ -141,12 +159,12 @@ int main() {
     // Check and create files if they don't exist
     for (int i = 0; i < NUM_FILES; i++) {
         string filename = getFilename(i);
-        ifstream test(filename, ios::binary);
-        if (!test) {
-            ofstream create(filename, ios::binary);
-            create.close();
+        FILE* fp = fopen(filename.c_str(), "rb");
+        if (!fp) {
+            fp = fopen(filename.c_str(), "wb");
+            if (fp) fclose(fp);
         } else {
-            test.close();
+            fclose(fp);
         }
     }
 
